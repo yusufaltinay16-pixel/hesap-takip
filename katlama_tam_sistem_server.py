@@ -9,7 +9,9 @@ import csv
 import socket
 import secrets
 from pathlib import Path
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
+from collections import defaultdict
+from statistics import median
 from typing import Optional
 from urllib.parse import quote, urlparse
 from html import escape
@@ -233,6 +235,7 @@ def init_db():
 
     initialize_protection(c)
     merge_tema_receipt_duplicate(c)
+    initialize_production_control(c)
     con.commit(); c.close(); con.close()
 
 
@@ -540,7 +543,12 @@ def restore_deleted(aid: int):
             cur.execute(f'SELECT id FROM {table} WHERE id=%s',(log['row_id'],))
             if cur.fetchone(): raise ValueError('Aynı numaralı kayıt var; üzerine yazılmadı.')
             backup_in_transaction(cur,'Geri alma öncesi')
-            cur.execute(f'INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table},%s::jsonb)',(json.dumps(log['before_data'],default=str),))
+            snapshot = dict(log['before_data'])
+            if table == 'entries':
+                snapshot.setdefault('approval_status','approved')
+                snapshot.setdefault('approval_revision',0)
+                snapshot.setdefault('approval_note','')
+            cur.execute(f'INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table},%s::jsonb)',(json.dumps(snapshot,default=str),))
             cur.execute('UPDATE audit_log SET restored_at=now() WHERE id=%s',(aid,))
         con.commit()
     except (ValueError, psycopg2.IntegrityError) as exc:
@@ -652,7 +660,7 @@ def page(title, body, nav=True):
     money_script = MONEY_VISIBILITY if money_button else ""
     nav_html = ""
     if nav:
-        nav_html = """<div class="nav"><a href="/dashboard">Ana Panel</a><a class="delivery-link" href="/deliveries">Firmaya Gönderilen Adet</a><a href="/workers">Çalışan Linkleri</a><a href="/products">Firma / Ürün / Fiyat</a><a href="/expenses">Masraflar</a><a href="/payments">Ödemeler</a><a href="/firm-receipts">Firma Tahsilat / Avans</a><a href="/month">Ay Sonu</a><a href="/security">Güvenlik / Yedek / Geçmiş</a><form method="post" action="/logout"><button class="btn gray">Çıkış</button></form></div>"""
+        nav_html = """<div class="nav"><a href="/dashboard">Ana Panel</a><a class="delivery-link" href="/deliveries">Firmaya Gönderilen Adet</a><a href="/production-control">Üretim ve Çalışan Kontrolü</a><a href="/workers">Çalışan Linkleri</a><a href="/products">Firma / Ürün / Fiyat</a><a href="/expenses">Masraflar</a><a href="/payments">Ödemeler</a><a href="/firm-receipts">Firma Tahsilat / Avans</a><a href="/month">Ay Sonu</a><a href="/security">Güvenlik / Yedek / Geçmiş</a><form method="post" action="/logout"><button class="btn gray">Çıkış</button></form></div>"""
     if title == "Katlama Atölyesi Ana Panel":
         daily_section = re.search(r"<section[^>]*id='daily-work-totals'.*?</section>", body, flags=re.S)
         if daily_section:
@@ -689,9 +697,9 @@ def calc_summary(month: Optional[str] = None):
                  JOIN products p ON p.id=d.product_id
                  {deliv_where}""", p)
 
-    earned = one(f"SELECT COALESCE(SUM(qty*worker_price),0) total FROM entries {entry_where}", p)
+    earned = one(f"SELECT COALESCE(SUM(qty*worker_price),0) total FROM approved_entries {entry_where}", p)
     production_where = "WHERE e.work_date LIKE %s" if month else ""
-    production = one(f"""SELECT COALESCE(SUM(e.qty),0) qty FROM entries e
+    production = one(f"""SELECT COALESCE(SUM(e.qty),0) qty FROM approved_entries e
                          JOIN work_types wt ON wt.id=e.work_type_id AND wt.counts_product=1
                          {production_where}""", p)
     exp = one(f"SELECT COALESCE(SUM(amount),0) total FROM expenses {exp_where}", p)
@@ -736,7 +744,7 @@ def last_entries(limit=300, month: Optional[str] = None):
     return rows(f"""
     WITH ranked AS (
         SELECT e.*,ROW_NUMBER() OVER(PARTITION BY e.worker_id,e.work_date ORDER BY e.id) rn
-        FROM entries e {where}
+        FROM approved_entries e {where}
     )
     SELECT e.id,e.work_date,w.name worker,COALESCE(wt.name,pr.name) product,e.qty,
            e.qty*e.worker_price hakedis,
@@ -787,7 +795,7 @@ def dashboard_today_work(work_day=None, report_month=None):
         SELECT COALESCE(wt.name, p.name) AS work_name,
                CASE WHEN wt.pay_basis='package' OR e.package_size>1 THEN 'paket' ELSE 'adet' END AS unit,
                SUM(e.qty) AS qty
-        FROM entries e
+        FROM approved_entries e
         JOIN products p ON p.id=e.product_id
         LEFT JOIN work_types wt ON wt.id=e.work_type_id
         WHERE e.work_date=%s
@@ -805,7 +813,7 @@ def dashboard_today_work(work_day=None, report_month=None):
     content = f"<div class='kpis'>{cards}</div>" if cards else "<div class='kpi'><span>Seçilen günde kayıt yok</span><b>0 adet</b><p>Başka bir tarih seçerek günlük toplamları görebilirsiniz.</p></div>"
     return (f"<section class='card' id='daily-work-totals' style='border:2px solid #22d3ee'>"
             f"<h2>Günlük Yapılan Toplam Adetler — {display_date(work_day)}</h2>"
-            "<p>Tüm çalışanların yaptığı işler burada iş türüne göre toplanır.</p>"
+            "<p>Onaylı işler burada iş türüne göre toplanır. <a class=\"btn cyan\" href=\"/production-control\">Tüm bildirimler ve onaylar</a></p>"
             "<form method='get' action='/dashboard' style='margin-bottom:18px'>"
             f"<input type='hidden' name='m' value='{escape(report_month or this_month())}'>"
             f"<label for='daily-work-date'>Gün seç</label><input id='daily-work-date' type='date' name='day' value='{work_day}' required style='max-width:200px;display:inline-block'> "
@@ -837,7 +845,7 @@ def dashboard(m: Optional[str] = None, day: Optional[str] = None):
     FROM products p
     JOIN firms f ON f.id=p.firm_id
     LEFT JOIN (SELECT product_id,SUM(firm_qty) firm_qty FROM deliveries WHERE deliv_date LIKE %s GROUP BY product_id) fd ON fd.product_id=p.id
-    LEFT JOIN (SELECT e.product_id,SUM(e.qty) worker_qty FROM entries e JOIN work_types wt ON wt.id=e.work_type_id WHERE wt.counts_product=1 AND e.work_date LIKE %s GROUP BY e.product_id) en ON en.product_id=p.id
+    LEFT JOIN (SELECT e.product_id,SUM(e.qty) worker_qty FROM approved_entries e JOIN work_types wt ON wt.id=e.work_type_id WHERE wt.counts_product=1 AND e.work_date LIKE %s GROUP BY e.product_id) en ON en.product_id=p.id
     WHERE p.active=1 AND (COALESCE(fd.firm_qty,0)>0 OR COALESCE(en.worker_qty,0)>0)
     ORDER BY f.name,p.name
     """, (m+'%', m+'%'))
@@ -852,12 +860,12 @@ def dashboard(m: Optional[str] = None, day: Optional[str] = None):
     JOIN firms f ON f.id=p.firm_id
     LEFT JOIN (
         SELECT e.product_id,SUM(e.qty) folded_qty
-        FROM entries e JOIN work_types x ON x.id=e.work_type_id
+        FROM approved_entries e JOIN work_types x ON x.id=e.work_type_id
         WHERE x.counts_product=1 AND e.work_date LIKE %s GROUP BY e.product_id
     ) k ON k.product_id=p.id
     LEFT JOIN (
         SELECT e.work_type_id,SUM(e.qty*e.package_size) stage_qty
-        FROM entries e WHERE e.work_date LIKE %s GROUP BY e.work_type_id
+        FROM approved_entries e WHERE e.work_date LIKE %s GROUP BY e.work_type_id
     ) en ON en.work_type_id=wt.id
     WHERE p.active=1 AND wt.active=1 AND wt.counts_product=0
       AND (COALESCE(k.folded_qty,0)>0 OR COALESCE(en.stage_qty,0)>0)
@@ -889,7 +897,7 @@ def workers(m: Optional[str] = None):
     host = public_base_url()
     accounts = {r['worker_id']: r for r in worker_month_summary_rows(report_month)}
     quantities = {r['worker_id']: r['qty'] for r in rows(
-        "SELECT worker_id,SUM(qty) qty FROM entries WHERE work_date LIKE %s GROUP BY worker_id", (report_month+'%',))}
+        "SELECT worker_id,SUM(qty) qty FROM approved_entries WHERE work_date LIKE %s GROUP BY worker_id", (report_month+'%',))}
     data = []
     for worker in rows("SELECT * FROM workers WHERE active=1 ORDER BY name"):
         account = accounts.get(worker['id'], {})
@@ -1142,7 +1150,7 @@ def worker_balance(worker_id: int, m: Optional[str] = None):
     report_month = m or this_month()
     accounts = worker_month_summary_rows(report_month, worker_id)
     account = accounts[0] if accounts else {}
-    today_total = one("SELECT COALESCE(SUM(qty*worker_price),0) earned FROM entries WHERE worker_id=%s AND work_date=%s AND work_date LIKE %s",
+    today_total = one("SELECT COALESCE(SUM(qty*worker_price),0) earned FROM approved_entries WHERE worker_id=%s AND work_date=%s AND work_date LIKE %s",
         (worker_id,today(),report_month+'%'))
     return dict(earned=account.get('earned',0), paid=account.get('paid',0),
         advance=account.get('advance',0), opening=account.get('opening',0),
@@ -1164,12 +1172,13 @@ def worker_page(token: str, saved: Optional[str] = None, error: Optional[str] = 
     total = worker_balance(worker["id"], report_month)
     paid_total = num(total["paid"])
     adv_total = num(total["advance"])
-    msg = "<div class='notice'>Adet kaydedildi.</div>" if saved else (f"<div class='bad'>{escape(str(error or ""))}</div>" if error else "")
+    msg = "<div class='notice'>Adet kaydedildi. Yönetici onayı bekleniyor.</div>" if saved else (f"<div class='bad'>{escape(str(error or ""))}</div>" if error else "")
     if deleted:
-        msg = "<div class='notice'>Adet kaydı silindi. Kazanç ve kalan tutarlar yeniden hesaplandı.</div>"
-    last_rows = rows("""SELECT e.id,e.work_date,f.name firm_name,p.name product_name,COALESCE(wt.name,p.name) product,e.qty,e.package_size,e.qty*e.package_size piece_qty,e.qty*e.worker_price earned,COALESCE(e.note,'') note FROM entries e JOIN products p ON p.id=e.product_id JOIN firms f ON f.id=e.firm_id_snapshot LEFT JOIN work_types wt ON wt.id=e.work_type_id WHERE e.worker_id=%s AND e.work_date LIKE %s ORDER BY e.work_date DESC,e.id DESC""", (worker["id"], report_month+"%"))
+        msg = "<div class='notice'>Onaylanmamış adet kaydı silindi.</div>"
+    last_rows = rows("""SELECT e.id,e.work_date,f.name firm_name,p.name product_name,COALESCE(wt.name,p.name) product,e.qty,e.package_size,e.qty*e.package_size piece_qty,CASE WHEN wt.pay_basis='package' OR e.package_size>1 THEN 'paket' ELSE 'adet' END unit,CASE WHEN e.approval_status='approved' THEN e.qty*e.worker_price ELSE 0 END earned,e.approval_status,e.approval_note,COALESCE(e.note,'') note FROM entries e JOIN products p ON p.id=e.product_id JOIN firms f ON f.id=e.firm_id_snapshot LEFT JOIN work_types wt ON wt.id=e.work_type_id WHERE e.worker_id=%s AND e.work_date LIKE %s ORDER BY e.work_date DESC,e.id DESC""", (worker["id"], report_month+"%"))
     monthly_groups, daily_groups = {}, {}
     for r in last_rows:
+        if r["approval_status"] != "approved": continue
         key = (r["firm_name"], r["product_name"], r["product"], int(num(r["package_size"])))
         for groups, group_key in ((monthly_groups, key), (daily_groups, (str(r["work_date"]),) + key)):
             if group_key not in groups:
@@ -1190,14 +1199,19 @@ def worker_page(token: str, saved: Optional[str] = None, error: Optional[str] = 
     daily_cards = daily_cards or "<p class='small'>Bu ay kayıt yok.</p>"
     record_cards = ""
     for r in last_rows:
-        is_package = int(num(r['package_size'])) > 1
+        is_package = r['unit'] == 'paket'
         first_label = "Paket Sayısı" if is_package else "Yapılan Adet"
-        package_value = f"{int(num(r['package_size']))}'li" if is_package else "Paket değil"
-        record_cards += f"""<div class='record-card'><div class='record-head'><b>{escape(str(r['product'] or ""))}</b><div class='record-date'>{display_date(r['work_date'])}</div></div><div class='record-values'><div class='record-value'><span>{first_label}</span><b>{int(num(r['qty']))}</b></div><div class='record-value'><span>Paket Türü</span><b>{package_value}</b></div><div class='record-value'><span>Toplam Ürün</span><b>{int(num(r['piece_qty']))}</b></div><div class='record-value'><span>Hakediş</span><b>{money(r['earned'])}</b></div></div>{f"<div class='record-note'>Not: {escape(str(r['note'] or ""))}</div>" if r['note'] else ''}<div class='record-actions'><a class='btn yellow' href='/w/{token}/edit/{r['id']}'>Güncelle</a><form method='post' action='/w/{token}/delete/{r['id']}'><button class='btn red' type='submit'>Sil</button></form></div></div>"""
+        package_value = (f"{int(num(r['package_size']))}'li" if r['package_size']>1 else "İç adet belirsiz") if is_package else "Paket değil"
+        piece_display = "Belirsiz" if is_package and r['package_size']<=1 else str(int(num(r['piece_qty'])))
+        actions = (f"<div class='record-actions'><a class='btn yellow' href='/w/{token}/edit/{r['id']}'>Güncelle</a><form method='post' action='/w/{token}/delete/{r['id']}'><button class='btn red' type='submit'>Sil</button></form></div>" if r['approval_status'] != 'approved' else "<p class='small'>Onaylı kayıt; düzeltme için yöneticiye başvurun.</p>")
+        record_cards += f"""<div class='record-card'><div class='record-head'><b>{escape(str(r['product'] or ""))}</b><div class='record-date'>{display_date(r['work_date'])}</div></div><div class='record-values'><div class='record-value'><span>{first_label}</span><b>{int(num(r['qty']))}</b></div><div class='record-value'><span>Paket Türü</span><b>{package_value}</b></div><div class='record-value'><span>Toplam Ürün</span><b>{piece_display}</b></div><div class='record-value'><span>Onaylı Hakediş</span><b>{money(r['earned'])}</b></div></div>{f"<div class='record-note'>Not: {escape(str(r['note'] or ""))}</div>" if r['note'] else ''}<div class='small'>Durum: {approval_label(r['approval_status'])} {escape(r['approval_note'] or '')}</div>{actions}</div>"""
     if not record_cards:
         record_cards = "<div class='center small'>Henüz kayıt yok.</div>"
     kalan = num(total["balance"])
-    body = f"""{msg}<div class="worker-hero"><div class="worker-title">{escape(worker['name'])}</div><div class="worker-sub">{report_month} dönemi — Net kalan = Önceki aydan devir + Bu ayki hakediş − Bu ayki ödeme − Bu ayki avans.</div><div class="kpis"><div class="kpi"><span>Bugünkü Kazancım</span><b>{money(total["today_earned"])}</b></div><div class="kpi"><span>Bu Ayki Hakedişim</span><b>{money(total['earned'] if total else 0)}</b></div><div class="kpi"><span>Bu Ayki Ödeme</span><b>{money(paid_total)}</b></div><div class="kpi"><span>Bu Ayki Avans</span><b>{money(adv_total)}</b></div><div class="kpi"><span>Önceki Aydan Devir</span><b>{money(total["opening"])}</b></div><div class="kpi"><span>Net Kalan</span><b>{money(kalan)}</b></div></div></div><div class="card"><h2>Aylık İş Adetlerim</h2><form method="get"><label>Ay seç</label><input type="month" name="m" value="{report_month}" required><button class="btn cyan">Göster</button></form><div class="kpis">{monthly_cards}</div></div><div class="card worker-form"><h2>Yapılan İşi Gir</h2><form method="post" action="/w/{token}/add"><div class="grid"><div><label>Tarih (Gün/Ay/Yıl)</label><input name="work_date" type="date" value="{today()}" required></div><div><label>Yapılan İş</label><select id="work_type_id" name="work_type_id" required onchange="paketAlani()">{product_opts}</select></div><div><label id="qty_label">Yapılan Adet / Paket Sayısı</label><input name="qty" type="number" min="1" required autofocus></div><div id="package_box"><label>Pakette Kaç Ürün Var?</label><select name="package_size"><option value="1">Paket sayısı esas (iç adet belirtilmedi)</option><option value="2">2'li</option><option value="3">3'lü</option><option value="4">4'lü</option><option value="6">6'lı</option><option value="7">7'li</option><option value="10">10'lu</option></select></div><div><label>Not</label><input name="note" placeholder="İsteğe bağlı"></div></div><br><button class="btn green" type="submit">ADETİ KAYDET</button></form></div><div class="card"><h2>Günlük İş Adetlerim</h2><div class="record-list">{daily_cards}</div></div><div class="card"><details><summary>Kayıtlarımı Güncelle / Sil</summary><div class='record-list'>{record_cards}</div></details></div><script>function paketAlani(){{var s=document.getElementById('work_type_id');var b=s.options[s.selectedIndex]?.dataset.basis==='package';document.getElementById('package_box').style.display=b?'block':'none';document.getElementById('qty_label').textContent=b?'Yapılan Paket Sayısı':'Yapılan Ürün Adedi';}}paketAlani();</script>"""
+    awaiting = sum(r['approval_status']=='pending' for r in last_rows)
+    returned = sum(r['approval_status']=='rejected' for r in last_rows)
+    status_notice = f"<div class='notice'>Bu ay {awaiting} kayıt onay bekliyor; {returned} kayıt iade edildi. Ayrıntılar: Kayıtlarımı Güncelle / Sil.</div>" if awaiting or returned else ''
+    body = f"""{msg}{status_notice}<div class="worker-hero"><div class="worker-title">{escape(worker['name'])}</div><div class="worker-sub">{report_month} dönemi — Net kalan = Önceki aydan devir + Onaylı hakediş − Bu ayki ödeme − Bu ayki avans.</div><div class="kpis"><div class="kpi"><span>Bugünkü Kazancım</span><b>{money(total["today_earned"])}</b></div><div class="kpi"><span>Bu Ayki Hakedişim</span><b>{money(total['earned'] if total else 0)}</b></div><div class="kpi"><span>Bu Ayki Ödeme</span><b>{money(paid_total)}</b></div><div class="kpi"><span>Bu Ayki Avans</span><b>{money(adv_total)}</b></div><div class="kpi"><span>Önceki Aydan Devir</span><b>{money(total["opening"])}</b></div><div class="kpi"><span>Net Kalan</span><b>{money(kalan)}</b></div></div></div><div class="card"><h2>Onaylı Aylık İş Adetlerim</h2><form method="get"><label>Ay seç</label><input type="month" name="m" value="{report_month}" required><button class="btn cyan">Göster</button></form><div class="kpis">{monthly_cards}</div></div><div class="card worker-form"><h2>Yapılan İşi Gir</h2><form method="post" action="/w/{token}/add"><div class="grid"><div><label>Tarih (Gün/Ay/Yıl)</label><input name="work_date" type="date" value="{today()}" required></div><div><label>Yapılan İş</label><select id="work_type_id" name="work_type_id" required onchange="paketAlani()">{product_opts}</select></div><div><label id="qty_label">Yapılan Adet / Paket Sayısı</label><input name="qty" type="number" min="1" required autofocus></div><div id="package_box"><label>Pakette Kaç Ürün Var?</label><select name="package_size"><option value="1">Paket sayısı esas (iç adet belirtilmedi)</option><option value="2">2'li</option><option value="3">3'lü</option><option value="4">4'lü</option><option value="6">6'lı</option><option value="7">7'li</option><option value="10">10'lu</option></select></div><div><label>Not</label><input name="note" placeholder="İsteğe bağlı"></div></div><br><button class="btn green" type="submit">ADETİ KAYDET</button></form></div><div class="card"><h2>Onaylı Günlük İş Adetlerim</h2><div class="record-list">{daily_cards}</div></div><div class="card"><details><summary>Kayıtlarımı Güncelle / Sil</summary><div class='record-list'>{record_cards}</div></details></div><script>function paketAlani(){{var s=document.getElementById('work_type_id');var b=s.options[s.selectedIndex]?.dataset.basis==='package';document.getElementById('package_box').style.display=b?'block':'none';document.getElementById('qty_label').textContent=b?'Yapılan Paket Sayısı':'Yapılan Ürün Adedi';}}paketAlani();</script>"""
     return page(worker["name"], body, nav=False)
 
 
@@ -1209,7 +1223,7 @@ def worker_add(token: str, work_date: str = Form(...), work_type_id: int = Form(
     if not worker or not work_type or int(qty) <= 0:
         return RedirectResponse(f"/w/{token}?error=Kayıt yapılamadı", status_code=303)
     pack = max(1, int(package_size)) if work_type["pay_basis"] == "package" else 1
-    exec_db("INSERT INTO entries(work_date,worker_id,product_id,work_type_id,qty,package_size,firm_price,worker_price,note,created_at,source) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'telefon')", (normalize_date(work_date), worker["id"], work_type["product_id"], work_type_id, qty, pack, work_type["firm_price"], work_type["worker_price"], note, now_iso()))
+    exec_db("INSERT INTO entries(work_date,worker_id,product_id,work_type_id,qty,package_size,firm_price,worker_price,note,created_at,source,approval_status) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'telefon','pending')", (normalize_date(work_date), worker["id"], work_type["product_id"], work_type_id, qty, pack, work_type["firm_price"], work_type["worker_price"], note, now_iso()))
     return RedirectResponse(f"/w/{token}?saved=1", status_code=303)
 
 
@@ -1217,7 +1231,7 @@ def worker_add(token: str, work_date: str = Form(...), work_type_id: int = Form(
 def worker_edit_form(token: str, eid: int):
     worker = get_worker_by_token(token)
     r = one("SELECT * FROM entries WHERE id=%s", (eid,))
-    if not worker or not r or r["worker_id"] != worker["id"]: return RedirectResponse(f"/w/{token}", status_code=303)
+    if not worker or not r or r["worker_id"] != worker["id"] or r["approval_status"] == "approved": return RedirectResponse(f"/w/{token}", status_code=303)
     work_types = rows("""SELECT wt.id,wt.name,wt.pay_basis,p.name product_name FROM work_types wt JOIN products p ON p.id=wt.product_id WHERE wt.active=1 AND p.active=1 ORDER BY p.name,wt.name""")
     opts = "".join([f"<option value='{w['id']}' {'selected' if w['id']==r.get('work_type_id') else ''}>{escape(str(w['product_name'] or ""))} — {escape(str(w['name'] or ""))}</option>" for w in work_types])
     pack_opts = "".join([f"<option value='{n}' {'selected' if n==int(r.get('package_size') or 1) else ''}>{n}'lü</option>" for n in (1,2,3,4,6,7,10)])
@@ -1230,11 +1244,11 @@ def worker_edit(token: str, eid: int, work_date: str = Form(...), work_type_id: 
     worker = get_worker_by_token(token)
     work_type = one("""SELECT wt.*,p.firm_price FROM work_types wt JOIN products p ON p.id=wt.product_id WHERE wt.id=%s""", (work_type_id,))
     previous = one("SELECT * FROM entries WHERE id=%s AND worker_id=%s", (eid,worker["id"])) if worker else None
-    if previous and worker and work_type and int(qty) > 0:
+    if previous and worker and work_type and int(qty) > 0 and previous["approval_status"] != "approved":
         if previous.get("work_type_id")==work_type_id and previous["product_id"]==work_type["product_id"]:
             work_type = dict(work_type,worker_price=previous["worker_price"],firm_price=previous["firm_price"])
         pack = max(1, int(package_size)) if work_type["pay_basis"] == "package" else 1
-        exec_db("UPDATE entries SET work_date=%s, product_id=%s, work_type_id=%s, qty=%s, package_size=%s, firm_price=%s, worker_price=%s, note=%s WHERE id=%s AND worker_id=%s", (normalize_date(work_date), work_type["product_id"], work_type_id, qty, pack, work_type["firm_price"], work_type["worker_price"], note, eid, worker["id"]))
+        exec_db("UPDATE entries SET work_date=%s, product_id=%s, work_type_id=%s, qty=%s, package_size=%s, firm_price=%s, worker_price=%s, note=%s, approval_status='pending', approval_note='', approval_revision=approval_revision+1 WHERE id=%s AND worker_id=%s AND approval_status<>'approved' AND approval_revision=%s", (normalize_date(work_date), work_type["product_id"], work_type_id, qty, pack, work_type["firm_price"], work_type["worker_price"], note, eid, worker["id"], previous["approval_revision"]))
     return RedirectResponse(f"/w/{token}", status_code=303)
 
 
@@ -1243,9 +1257,9 @@ def worker_delete(token: str, eid: int):
     worker = get_worker_by_token(token)
     if not worker:
         return RedirectResponse(f"/w/{token}", status_code=303)
-    deleted_id = exec_db("DELETE FROM entries WHERE id=%s AND worker_id=%s RETURNING id", (eid, worker["id"]))
+    deleted_id = exec_db("DELETE FROM entries WHERE id=%s AND worker_id=%s AND approval_status<>'approved' RETURNING id", (eid, worker["id"]))
     if deleted_id is None:
-        return RedirectResponse(f"/w/{token}?error=" + quote("Kayıt bulunamadı veya daha önce silindi."), status_code=303)
+        return RedirectResponse(f"/w/{token}?error=" + quote("Kayıt bulunamadı, silindi veya yönetici tarafından onaylandı."), status_code=303)
     return RedirectResponse(f"/w/{token}?deleted={deleted_id}&v={secrets.token_hex(4)}", status_code=303)
 
 
@@ -1270,8 +1284,8 @@ def edit_entry(eid: int, work_date: str = Form(...), worker_id: int = Form(...),
         if previous.get("work_type_id")==work_type_id and previous["product_id"]==work_type["product_id"]:
             work_type = dict(work_type,worker_price=previous["worker_price"],firm_price=previous["firm_price"])
         pack = max(1, int(package_size)) if work_type["pay_basis"] == "package" else 1
-        exec_db("UPDATE entries SET work_date=%s, worker_id=%s, product_id=%s, work_type_id=%s, qty=%s, package_size=%s, firm_price=%s, worker_price=%s, note=%s WHERE id=%s", (normalize_date(work_date), worker_id, work_type["product_id"], work_type_id, qty, pack, work_type["firm_price"], work_type["worker_price"], note, eid))
-    return RedirectResponse("/dashboard", status_code=303)
+        exec_db("UPDATE entries SET work_date=%s, worker_id=%s, product_id=%s, work_type_id=%s, qty=%s, package_size=%s, firm_price=%s, worker_price=%s, note=%s, approval_revision=approval_revision+1 WHERE id=%s AND approval_revision=%s", (normalize_date(work_date), worker_id, work_type["product_id"], work_type_id, qty, pack, work_type["firm_price"], work_type["worker_price"], note, eid, previous["approval_revision"]))
+    return RedirectResponse("/production-control" if previous and previous['approval_status'] != 'approved' else "/dashboard", status_code=303)
 
 
 @app.post("/delete-entry/{entry_id}")
@@ -1371,7 +1385,7 @@ def add_bulk_payment(m: str = Form(...), selected: list[str] = Form(default=[]))
         CROSS JOIN LATERAL (
             SELECT ROUND(COALESCE(SUM(t.amount),0)::numeric,2) AS balance
             FROM (
-                SELECT qty*worker_price AS amount FROM entries WHERE worker_id=w.id AND work_date<%s
+                SELECT qty*worker_price AS amount FROM approved_entries WHERE worker_id=w.id AND work_date<%s
                 UNION ALL SELECT -amount FROM advances WHERE worker_id=w.id AND adv_date<%s
                 UNION ALL SELECT -amount FROM payments WHERE worker_id=w.id AND pay_date<%s
             ) t
@@ -1505,7 +1519,7 @@ def firm_month_summary(m: str, firm_id: Optional[int] = None):
         ) d ON d.firm_id=f.id
         LEFT JOIN (
             SELECT e.firm_id_snapshot firm_id,SUM(e.qty*e.worker_price) labor
-            FROM entries e JOIN products p ON p.id=e.product_id
+            FROM approved_entries e JOIN products p ON p.id=e.product_id
             WHERE e.work_date LIKE %s GROUP BY e.firm_id_snapshot
         ) e ON e.firm_id=f.id
         WHERE (%s IS NULL OR f.id=%s) AND (f.active=1 OR %s IS NOT NULL) AND (COALESCE(d.revenue,0)<>0 OR COALESCE(e.labor,0)<>0)
@@ -1518,7 +1532,7 @@ def worker_month_detail(m: str, worker_id: Optional[int] = None):
         SELECT e.work_date,w.id worker_id,w.name worker,f.name firm_name,p.name product,wt.name work_type,
                e.package_size,SUM(e.qty) qty,SUM(e.qty*e.package_size) product_qty,
                e.worker_price,SUM(e.qty*e.worker_price) earned
-        FROM entries e
+        FROM approved_entries e
         JOIN workers w ON w.id=e.worker_id
         JOIN products p ON p.id=e.product_id
         JOIN firms f ON f.id=e.firm_id_snapshot
@@ -1535,7 +1549,7 @@ def worker_month_summary_rows(m: str, worker_id: Optional[int] = None):
     end = date(d.year + (d.month == 12), 1 if d.month == 12 else d.month + 1, 1).isoformat()
     return rows("""
         WITH movements AS (
-          SELECT worker_id,work_date dt,qty*worker_price earned,0::double precision advance,0::double precision paid FROM entries
+          SELECT worker_id,work_date dt,qty*worker_price earned,0::double precision advance,0::double precision paid FROM approved_entries
           UNION ALL SELECT worker_id,adv_date,0,amount,0 FROM advances
           UNION ALL SELECT worker_id,pay_date,0,0,amount FROM payments
         ), totals AS (
@@ -1791,6 +1805,244 @@ def export_firms(m: Optional[str] = None, firm_id: Optional[int] = None):
         for r in firm_receipt_detail(m, firm_id):
             wr.writerow([display_date(r['receipt_date']),r['firm_name'],'Alınan Avans' if r['kind']=='advance' else 'Tahsilat',report_money(r['amount']),r['note'] or ''])
     return FileResponse(out,filename=out.name)
+
+
+# Production control: existing entries are approved by default (no historical
+# balance change). New phone submissions explicitly enter the pending state.
+def initialize_production_control(cur):
+    cur.execute("""
+        ALTER TABLE entries ADD COLUMN IF NOT EXISTS approval_status TEXT NOT NULL DEFAULT 'approved'
+            CHECK (approval_status IN ('approved','pending','rejected'));
+        ALTER TABLE entries ADD COLUMN IF NOT EXISTS approval_revision BIGINT NOT NULL DEFAULT 0;
+        ALTER TABLE entries ADD COLUMN IF NOT EXISTS approval_note TEXT NOT NULL DEFAULT '';
+        CREATE INDEX IF NOT EXISTS entries_approval_date_idx ON entries(approval_status,work_date);
+        CREATE OR REPLACE VIEW approved_entries AS SELECT * FROM entries WHERE approval_status='approved';
+    """)
+
+
+def approval_label(status):
+    return {'approved':'Onaylı','pending':'Onay bekliyor','rejected':'İade edildi'}.get(status, status)
+
+
+def production_period(anchor, period):
+    d = date.fromisoformat(normalize_date(anchor or today()))
+    if period == 'day':
+        start, end = d, d + timedelta(days=1)
+    elif period == 'week':
+        start = d - timedelta(days=d.weekday())
+        end = start + timedelta(days=7)
+    elif period == 'month':
+        start = d.replace(day=1)
+        end = date(d.year + (d.month == 12), d.month % 12 + 1, 1)
+    else:
+        raise HTTPException(400, 'Geçersiz dönem.')
+    return start.isoformat(), end.isoformat()
+
+
+def quantity_text(n):
+    return f'{int(n):,}'.replace(',', '.')
+
+
+def production_stats(records):
+    """Compare like with like: same date, firm, product, operation, unit/pack size.
+    Each worker's daily total is compared with the median of other workers.
+    Returns alerts only, never evidence of fraud or automatic pay deductions.
+    """
+    totals, daily, people = defaultdict(int), defaultdict(dict), defaultdict(dict)
+    for r in records:
+        if r['approval_status'] == 'rejected':
+            continue
+        key = (r['firm_id_snapshot'], r['product_id'], r['work_type_id'], r['unit'], r['package_size'])
+        label = (r['firm_name'], r['product_name'], r['work_name'], r['unit'], r['package_size'])
+        totals[label] += r['qty']
+        k = (r['work_date'], key)
+        worker = daily[k].setdefault(r['worker_id'], {'qty':0,'rows':[]})
+        worker['qty'] += r['qty']
+        worker['rows'].append(r)
+        group = people.setdefault((label, r['worker_id'], r['worker_name']), {'qty':0,'days':set()})
+        group['qty'] += r['qty']
+        group['days'].add(r['work_date'])
+    alerts = []
+    for (_, _key), workers in daily.items():
+        for wid, current in workers.items():
+            others = [v['qty'] for other, v in workers.items() if other != wid]
+            # At least two peers; within the same work/day only.
+            base = median(others) if len(others) >= 2 else 0
+            r = current['rows'][0]
+            if base > 0 and (current['qty'] > base*1.5 or current['qty'] < base*0.5):
+                pct = round((current['qty']/base-1)*100)
+                alerts.append((r, current['qty'], f'Aynı gün ve işte diğer çalışanların medyanı {quantity_text(base)}; fark %{pct:+d}.'))
+            if len(current['rows']) > 1:
+                alerts.append((r, current['qty'], f'Aynı gün ve işte {len(current["rows"])} kayıt var; mükerrer olabilir.'))
+    return totals, people, alerts
+
+
+def production_comparison(records, deliveries, configured_stages=()):
+    """Units are never added across operations for true product counts.
+    Package size 1 for a package job means the inner count was unspecified.
+    """
+    main, stages, delivered, labels = {}, {}, defaultdict(int), {}
+    for r in records:
+        if r['approval_status'] == 'rejected':
+            continue
+        k = (r['firm_id_snapshot'], r['product_id'])
+        labels[k] = (r['firm_name'], r['product_name'])
+        value = None if r['unit']=='paket' and r['package_size']<=1 else r['qty']*r['package_size']
+        if r['counts_product']:
+            old = main.get(k,0)
+            main[k] = None if old is None or value is None else old+value
+        else:
+            sk = (k,r['work_type_id'],r['work_name'])
+            old = stages.get(sk,0)
+            stages[sk] = None if old is None or value is None else old+value
+    for r in deliveries:
+        k = (r['firm_id_snapshot'],r['product_id'])
+        labels[k] = (r['firm_name'],r['product_name'])
+        delivered[k] += r['qty']
+    for r in configured_stages:
+        for k in list(labels):
+            if k[1]==r['product_id'] and k in main:
+                stages.setdefault((k,r['id'],r['name']),0)
+    result = []
+    for k,label in sorted(labels.items(), key=lambda item:item[1]):
+        result.append((*label,'Firma teslimi',main.get(k),delivered.get(k,0)))
+        for (product_key,_,name),value in sorted(stages.items(),key=lambda item:item[0][2]):
+            if product_key == k:
+                result.append((*label,name,main.get(k),value))
+    return result
+
+
+def production_records(start, end, firm_id=None):
+    return rows("""
+        SELECT e.*,w.name worker_name,p.name product_name,f.name firm_name,
+               COALESCE(wt.name,p.name) work_name,
+               COALESCE(wt.counts_product,0) counts_product,
+               CASE WHEN wt.pay_basis='package' OR e.package_size>1 THEN 'paket' ELSE 'adet' END unit
+        FROM entries e JOIN workers w ON w.id=e.worker_id
+        JOIN products p ON p.id=e.product_id JOIN firms f ON f.id=e.firm_id_snapshot
+        LEFT JOIN work_types wt ON wt.id=e.work_type_id
+        WHERE e.work_date >= %s AND e.work_date < %s AND (%s IS NULL OR e.firm_id_snapshot=%s)
+        ORDER BY e.work_date DESC,e.id DESC
+    """,(start,end,firm_id,firm_id))
+
+
+def control_table(headers, data):
+    body = ''.join('<tr>'+''.join(f'<td>{cell}</td>' for cell in line)+'</tr>' for line in data)
+    body = body or f'<tr><td colspan="{len(headers)}" class="center small">Kayıt yok.</td></tr>'
+    return '<div class="table-wrap"><table style="min-width:680px"><tr>'+''.join(f'<th>{escape(h)}</th>' for h in headers)+'</tr>'+body+'</table></div>'
+
+
+def control_job_label(label):
+    firm, product, work, unit, pack = label
+    unit_label = f"{pack}'li paket" if unit=='paket' and pack>1 else ('paket (iç adet belirsiz)' if unit=='paket' else 'adet')
+    return [escape(firm),escape(product),escape(work),escape(unit_label)]
+
+
+@app.get('/production-control', response_class=HTMLResponse)
+def production_control(day: Optional[str]=None, period: str='day', firm_id: Optional[int]=None,
+                       worker_id: Optional[int]=None, message: Optional[str]=None):
+    day = normalize_date(day or today())
+    start,end = production_period(day,period)
+    firms = rows('SELECT id,name FROM firms ORDER BY name')
+    workers_list = rows('SELECT id,name FROM workers ORDER BY name')
+    def opts(items, selected):
+        return '<option value="0">Tümü</option>'+''.join(f'<option value="{r["id"]}" {"selected" if r["id"]==selected else ""}>{escape(r["name"])}</option>' for r in items)
+    firm_id,worker_id=firm_id or None,worker_id or None
+    records=production_records(start,end,firm_id)
+    selected=[r for r in records if worker_id is None or r['worker_id']==worker_id]
+    # Alerts use everyone as peers, even when a single employee is selected.
+    _,_,all_alerts=production_stats(records)
+    totals,people,_=production_stats(selected)
+    alerts=[a for a in all_alerts if worker_id is None or a[0]['worker_id']==worker_id]
+    deliveries=rows("""SELECT d.firm_id_snapshot,d.product_id,f.name firm_name,p.name product_name,SUM(d.firm_qty) qty
+        FROM deliveries d JOIN firms f ON f.id=d.firm_id_snapshot JOIN products p ON p.id=d.product_id
+        WHERE d.deliv_date >= %s AND d.deliv_date < %s AND (%s IS NULL OR d.firm_id_snapshot=%s)
+        GROUP BY d.firm_id_snapshot,d.product_id,f.name,p.name""",(start,end,firm_id,firm_id))
+    configured=rows("SELECT id,product_id,name FROM work_types WHERE counts_product=0 AND active=1")
+    comparison=production_comparison(records,deliveries,configured)
+    query=f'day={day}&period={period}&firm_id={firm_id or 0}&worker_id={worker_id or 0}'
+    def return_fields(r):
+        return f'<input type="hidden" name="revision" value="{r["approval_revision"]}"><input type="hidden" name="day" value="{day}"><input type="hidden" name="period" value="{period}"><input type="hidden" name="firm_id" value="{firm_id or 0}"><input type="hidden" name="worker_id" value="{worker_id or 0}">'
+    def actions(r):
+        if r['approval_status']=='approved':
+            return f'<a class="btn yellow" href="/edit-entry/{r["id"]}">Düzelt</a>'
+        if r['approval_status']=='rejected':
+            return f'<a class="btn yellow" href="/edit-entry/{r["id"]}">Düzelt</a><form method="post" action="/production-control/{r["id"]}/review">{return_fields(r)}<button class="btn green" name="decision" value="approved">Onayla</button></form>'
+        return (f'<a class="btn yellow" href="/edit-entry/{r["id"]}">Düzelt</a>'
+                f'<form method="post" action="/production-control/{r["id"]}/review">{return_fields(r)}'
+                '<label>İade açıklaması (iade için gerekli)</label><input name="note" maxlength="300"><button class="btn green" name="decision" value="approved">Onayla</button> '
+                '<button class="btn red" name="decision" value="rejected">İade et</button></form>')
+    approved=sum(r['qty']*r['worker_price'] for r in selected if r['approval_status']=='approved')
+    pending=sum(r['qty']*r['worker_price'] for r in selected if r['approval_status']=='pending')
+    pieces=sum(r['qty'] for r in selected if r['approval_status']!='rejected' and r['unit']=='adet')
+    packages=sum(r['qty'] for r in selected if r['approval_status']!='rejected' and r['unit']=='paket')
+    pending_count=sum(r['approval_status']=='pending' for r in selected)
+    oldest=one("SELECT COUNT(*) AS n,MIN(work_date) AS first FROM entries WHERE approval_status='pending'")
+    period_options=''.join(f'<option value="{k}" {"selected" if k==period else ""}>{v}</option>' for k,v in [('day','Günlük'),('week','Haftalık (Pzt–Paz)'),('month','Aylık')])
+    body=f"""<div class="card"><h2>Üretim ve Çalışan Kontrolü</h2>
+      <form method="get" action="/production-control"><div class="grid"><div><label>Dönem</label><select name="period">{period_options}</select></div><div><label>Tarih</label><input type="date" name="day" value="{day}" required></div><div><label>Firma</label><select name="firm_id">{opts(firms,firm_id)}</select></div><div><label>Çalışan</label><select name="worker_id">{opts(workers_list,worker_id)}</select></div><div><label>&nbsp;</label><button class="btn cyan">Göster</button></div></div></form>
+      <p>{display_date(start)} – {display_date((date.fromisoformat(end)-timedelta(days=1)).isoformat())}</p>
+      <p class="small">Adet ve paket ayrı sayılır; farklı işlemlerin toplamı benzersiz ürün adedi değildir. İade edilen kayıtlar üretim toplamından çıkarılır.</p></div>"""
+    if message: body+=f'<div class="notice">{escape(message)}</div>'
+    if oldest and oldest['n']:
+        body+=f'<div class="notice">Tüm tarihlerde {quantity_text(oldest["n"])} kayıt onay bekliyor. En eski: <a class="btn cyan" href="/production-control?day={oldest["first"]}&amp;period=day">{display_date(oldest["first"])}</a></div>'
+    body+='<div class="card"><div class="kpis">'+''.join(f'<div class="kpi"><span>{label}</span><b>{value}</b></div>' for label,value in [('Bildirilen işlem adedi',quantity_text(pieces)),('Bildirilen paket',quantity_text(packages)),('Onaylı hakediş',money(approved)),('Bekleyen hakediş',money(pending)),('Bekleyen kayıt',quantity_text(pending_count))])+'</div></div>'
+    rank=[[*control_job_label(k),quantity_text(v)] for k,v in sorted(totals.items(),key=lambda i:(i[0][3],-i[1],i[0]))]
+    daily_totals=defaultdict(lambda:[0,0,0,0])
+    for r in selected:
+        if r['approval_status']=='rejected': continue
+        acc=daily_totals[r['work_date']]
+        acc[0 if r['unit']=='adet' else 1]+=r['qty']
+        acc[2 if r['approval_status']=='approved' else 3]+=r['qty']*r['worker_price']
+    body+='<div class="card"><h2>Gün gün üretim</h2>'+control_table(['Tarih','İşlem adedi','Paket','Onaylı hakediş','Bekleyen hakediş'],[[display_date(d),quantity_text(x[0]),quantity_text(x[1]),money(x[2]),money(x[3])] for d,x in sorted(daily_totals.items(),reverse=True)])+'</div>'
+    body+='<div class="card"><h2>En çok yapılan işler</h2><p class="small">Adet ve paket kendi biriminde yüksekten düşüğe sıralanır.</p>'+control_table(['Firma','Ürün','İş','Birim','Miktar'],rank)+'</div>'
+    perf=[[*control_job_label(k[0]),escape(k[2]),quantity_text(v['qty']),str(len(v['days'])),f"{v['qty']/len(v['days']):.1f}"] for k,v in sorted(people.items(),key=lambda i:(i[0][0],-i[1]['qty'],i[0][2]))]
+    product_rank=defaultdict(int)
+    unknown_products=set()
+    for r in selected:
+        if r['approval_status']=='rejected' or not r['counts_product']: continue
+        k=(r['firm_name'],r['product_name'])
+        if r['unit']=='paket' and r['package_size']<=1: unknown_products.add(k)
+        else: product_rank[k]+=r['qty']*r['package_size']
+    product_lines=[[escape(k[0]),escape(k[1]),quantity_text(v)] for k,v in sorted(product_rank.items(),key=lambda x:-x[1]) if k not in unknown_products]
+    product_lines.extend([escape(k[0]),escape(k[1]),'İç adet belirsiz'] for k in sorted(unknown_products))
+    body+='<div class="card"><h2>Ürün sıralaması (ana iş)</h2>'+control_table(['Firma','Ürün','Bildirilen ürün adedi'],product_lines)+'</div>'
+    body+='<div class="card"><h2>Çalışan performansı (aynı iş ve birim)</h2>'+control_table(['Firma','Ürün','İş','Birim','Çalışan','Toplam','Kayıtlı gün','Günlük ort.'],perf)+'</div>'
+    body+='<div class="card"><h2>Kontrol uyarıları</h2><p class="small">Aynı gün, aynı iş, aynı birim ve paket boyutunda en az iki diğer çalışan varsa medyana göre %50 üzeri/altı fark uyarıdır. Çalışma süresi ve iş zorluğu bilinmediğinden bu uyarı hata veya hile kanıtı değildir.</p>'+control_table(['Tarih','Çalışan','Firma / Ürün / İş','Günlük miktar','Uyarı'],[[display_date(r['work_date']),escape(r['worker_name']),escape(f"{r['firm_name']} / {r['product_name']} / {r['work_name']}"),quantity_text(q),escape(reason)] for r,q,reason in alerts])+'</div>'
+    cmp=[]
+    for firm,product,stage,main,actual in comparison:
+        diff=actual-main if main is not None and actual is not None else None
+        cmp.append([escape(firm),escape(product),escape(stage),quantity_text(main) if main is not None else 'Belirsiz',quantity_text(actual) if actual is not None else 'Belirsiz',f'<span class="{diff_class(diff)}">{diff:+d}</span>' if diff is not None else 'Karşılaştırılamaz'])
+    body+='<div class="card"><h2>Firma bazında adet karşılaştırması</h2><p class="small">Tüm çalışanlar, seçilen firma ve dönem: bildirilen (onaylı + bekleyen) ana iş ile diğer işlemler ve teslim adedi karşılaştırılır. Farklar stok, farklı teslim tarihi veya farklı işlem gereksiniminden kaynaklanabilir. Paket içi adet belirtilmemişse karşılaştırma belirsizdir.</p>'+control_table(['Firma','Ürün','Karşılaştırma','Ana iş ürün adedi','Diğer adet','Fark (diğer − ana)'],cmp)+'</div>'
+    details=[]
+    for r in sorted(selected,key=lambda r:(r['approval_status']!='pending',-r['id'])):
+        details.append([f'#{r["id"]}<br>{display_date(r["work_date"])}',escape(r['worker_name']),escape(f'{r["firm_name"]} / {r["product_name"]} / {r["work_name"]}'),quantity_text(r['qty'])+' '+escape(r['unit']),money(r['qty']*r['worker_price']),escape(approval_label(r['approval_status']))+'<br>'+escape(r['approval_note'] or ''),actions(r)])
+    body+='<div class="card"><h2>Kayıtlar ve yönetici onayı</h2><p class="small">Bekleyen kayıtlar ödeme, avans bakiyesi ve kâr hesabına dahil değildir. İade edilen kayıt çalışan tarafından düzeltilebilir.</p>'+control_table(['Kayıt','Çalışan','İş','Miktar','Kayıt tutarı','Durum','İşlem'],details)+'</div>'
+    logs=rows("SELECT * FROM audit_log WHERE table_name='entries' ORDER BY id DESC LIMIT 200")
+    histories=[]
+    for log in logs:
+        a,b=log['before_data'] or {},log['after_data'] or {}
+        changes={key:{'önce':a.get(key),'sonra':b.get(key)} for key in ('work_date','worker_id','product_id','work_type_id','qty','package_size','worker_price','approval_status','approval_note','note') if a.get(key)!=b.get(key)}
+        histories.append([escape(str(log['occurred_at'])),escape(log['actor']),f'#{log["row_id"]}',escape({'INSERT':'Eklendi','UPDATE':'Değişti','DELETE':'Silindi'}.get(log['operation'],log['operation'])),f'<details><summary>Ayrıntı</summary><pre style="white-space:pre-wrap">{escape(json.dumps(changes,ensure_ascii=False,default=str))}</pre></details>'])
+    body+='<div class="card"><h2>Değişiklik geçmişi (tüm üretim kayıtları, son 200)</h2>'+control_table(['Zaman','Kim','Kayıt','İşlem','Önce / sonra'],histories)+'</div>'
+    return page('Üretim ve Çalışan Kontrolü',body)
+
+
+@app.post('/production-control/{eid}/review')
+def production_review(eid: int, decision: str=Form(...), revision: int=Form(...), note: str=Form(''),
+                      day: str=Form(...), period: str=Form('day'), firm_id: int=Form(0), worker_id: int=Form(0)):
+    day=normalize_date(day)
+    production_period(day,period)
+    note=note.strip()
+    if decision not in ('approved','rejected') or len(note)>300 or (decision=='rejected' and not note):
+        raise HTTPException(400,'İade açıklaması gerekli; en fazla 300 karakter.')
+    # Atomic conditional update ensures no duplicate approval or approval of a stale record.
+    changed=exec_db("""UPDATE entries SET approval_status=%s,approval_note=%s,approval_revision=approval_revision+1
+        WHERE id=%s AND approval_revision=%s AND approval_status IN ('pending','rejected')
+        AND approval_status<>%s RETURNING id""",(decision,note,eid,revision,decision))
+    msg='Kayıt onaylandı.' if changed and decision=='approved' else 'Kayıt çalışana iade edildi.' if changed else 'Kayıt değişmiş veya zaten işlenmiş. Sayfayı yenileyin.'
+    return RedirectResponse(f'/production-control?day={day}&period={period}&firm_id={firm_id}&worker_id={worker_id}&message='+quote(msg),status_code=303)
+
 
 
 if __name__ == "__main__":
